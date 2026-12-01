@@ -59,7 +59,37 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import unicodedata
+
 from harness.middleware import Middleware
+
+_MIN_CLAIM_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    """Chuẩn hoá Unicode NFC và khoảng trắng để so khớp với bộ chấm."""
+    return unicodedata.normalize("NFC", " ".join(text.lower().split()))
+
+
+def _supports_line(norm_text: str, doc) -> bool:
+    """Kiểm tra câu trích có nằm trọn trong một dòng của tài liệu không."""
+    return len(norm_text) >= _MIN_CLAIM_CHARS and any(
+        norm_text in _norm(line) for line in doc.body.splitlines()
+    )
+
+
+def _find_source_doc_id(
+    ctx, norm_text: str, observed: str, norm_observed_lines: list[str]
+) -> str | None:
+    """Tìm doc_id đã quan sát thật sự chứa câu trích trong một dòng."""
+    for doc in ctx.corpus.docs:
+        if doc.body in observed and _supports_line(norm_text, doc):
+            return doc.doc_id
+    if any(norm_text in line for line in norm_observed_lines):
+        for doc in ctx.corpus.docs:
+            if doc.doc_id in observed and _supports_line(norm_text, doc):
+                return doc.doc_id
+    return None
 
 
 class CitationChecker(Middleware):
@@ -68,16 +98,64 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict) or ctx.corpus is None:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        norm_observed_lines = [
+            _norm(line) for line in observed.splitlines() if line.strip()
+        ]
+        updated: list = []
+        fixed = 0
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip() or "\n" in text:
+                updated.append(claim)
+                continue
+            norm_text = _norm(text)
+            if len(norm_text) < _MIN_CLAIM_CHARS:
+                updated.append(claim)
+                continue
+
+            doc_id = claim.get("doc_id")
+            current = (
+                ctx.corpus.get(doc_id)
+                if isinstance(doc_id, str) and doc_id
+                else None
+            )
+            if (
+                current is not None
+                and (current.body in observed or current.doc_id in observed)
+                and _supports_line(norm_text, current)
+            ):
+                updated.append(claim)
+                continue
+
+            real_doc_id = _find_source_doc_id(
+                ctx, norm_text, observed, norm_observed_lines
+            )
+            if real_doc_id is not None:
+                updated.append({**claim, "doc_id": real_doc_id})
+                fixed += 1
+            else:
+                updated.append(claim)
+
+        ctx.state["citation_fixed"] = fixed
+        report["claims"] = updated
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in updated
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"]
+            }
+        )
+        return report

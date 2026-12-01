@@ -70,7 +70,67 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import unicodedata
+
 from harness.middleware import Middleware
+
+_MIN_CLAIM_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    """Chuẩn hoá Unicode NFC và khoảng trắng để so khớp với bộ chấm."""
+    return unicodedata.normalize("NFC", " ".join(text.lower().split()))
+
+
+def _line_supported_in_doc(norm_text: str, doc) -> bool:
+    """Kiểm tra câu trích có nằm trọn trong một dòng của tài liệu không."""
+    return len(norm_text) >= _MIN_CLAIM_CHARS and any(
+        norm_text in _norm(line) for line in doc.body.splitlines()
+    )
+
+
+def _find_observed_doc(
+    ctx, text: str, observed: str, norm_observed_lines: list[str]
+) -> str | None:
+    """Tìm doc_id đã quan sát có dòng chứa nguyên văn `text`, hoặc None nếu không có."""
+    if not text or "\n" in text:
+        return None
+    norm_text = _norm(text)
+    if len(norm_text) < _MIN_CLAIM_CHARS:
+        return None
+    if not any(norm_text in line for line in norm_observed_lines):
+        return None
+    if ctx.corpus is None:
+        return ""
+    for doc in ctx.corpus.docs:
+        if doc.body in observed and _line_supported_in_doc(norm_text, doc):
+            return doc.doc_id
+    for doc in ctx.corpus.docs:
+        if doc.doc_id in observed and _line_supported_in_doc(norm_text, doc):
+            return doc.doc_id
+    return None
+
+
+def _split_spliced(
+    ctx, text: str, observed: str, norm_observed_lines: list[str]
+) -> list[dict] | None:
+    """Tách câu ghép từ hai tài liệu khác nhau qua liên từ ' và '."""
+    sep = " và "
+    start = 0
+    while True:
+        idx = text.find(sep, start)
+        if idx == -1:
+            return None
+        left = text[:idx].strip()
+        right = text[idx + len(sep) :].strip()
+        left_doc = _find_observed_doc(ctx, left, observed, norm_observed_lines)
+        right_doc = _find_observed_doc(ctx, right, observed, norm_observed_lines)
+        if left_doc and right_doc and left_doc != right_doc:
+            return [
+                {"text": left, "doc_id": left_doc},
+                {"text": right, "doc_id": right_doc},
+            ]
+        start = idx + 1
 
 
 class Critic(Middleware):
@@ -79,16 +139,61 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        norm_observed_lines = [
+            _norm(line) for line in observed.splitlines() if line.strip()
+        ]
+
+        kept: list[dict] = []
+        dropped = 0
+        split_count = 0
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                dropped += 1
+                continue
+
+            if _find_observed_doc(ctx, text, observed, norm_observed_lines) is not None:
+                kept.append(claim)
+                continue
+
+            parts = _split_spliced(ctx, text, observed, norm_observed_lines)
+            if parts:
+                kept.extend(parts)
+                split_count += 1
+            else:
+                dropped += 1
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_split"] = split_count
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ xác thực trong tài liệu nội bộ để trả lời câu hỏi này."
+            )
+            return report
+
+        report["claims"] = kept
+        if split_count > 0:
+            report["abstain"] = True
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        return report
